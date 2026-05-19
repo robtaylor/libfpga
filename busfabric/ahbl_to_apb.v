@@ -35,15 +35,17 @@ module ahbl_to_apb #(
 
 // Transfer state machine
 
-localparam W_APB_STATE = 3;
-localparam S_READY = 3'd0; // Idle upstream dphase or end of read/write dphase
-localparam S_RD0   = 3'd1; // Downstream setup phase (cannot stall)
-localparam S_RD1   = 3'd2; // Downstream access phase (may stall or error)
-localparam S_WR0   = 3'd3; // Sample hwdata
-localparam S_WR1   = 3'd4; // Downstream setup phase (cannot stall)
-localparam S_WR2   = 3'd5; // Downstream access phase (may stall or error)
-localparam S_ERR0  = 3'd6; // AHBL error response, first cycle
-localparam S_ERR1  = 3'd7; // AHBL error response, and accept new address phase if not deasserted.
+localparam W_APB_STATE = 4;
+localparam S_READY  = 4'd0; // Idle upstream dphase or end of read/write dphase
+localparam S_RD0    = 4'd1; // Downstream setup phase (cannot stall)
+localparam S_RD1    = 4'd2; // Downstream access phase (may stall or error)
+localparam S_WR0    = 4'd3; // Sample hwdata
+localparam S_WR1    = 4'd4; // Downstream setup phase (cannot stall)
+localparam S_WR2    = 4'd5; // Downstream access phase (may stall or error)
+localparam S_ERR0   = 4'd6; // AHBL error response, first cycle
+localparam S_ERR1   = 4'd7; // AHBL error response, and accept new address phase if not deasserted.
+localparam S_POSTWR = 4'd8; // One-cycle bubble after S_WR2 retire — assert hready_resp, but do NOT decode a fresh aphase
+localparam S_POSTRD = 4'd9; // One-cycle bubble after S_RD1 retire — assert hready_resp, but do NOT decode a fresh aphase
 
 reg [W_APB_STATE-1:0] apb_state;
 reg [W_APB_STATE-1:0] apb_state_nxt;
@@ -55,14 +57,20 @@ wire [W_APB_STATE-1:0] aphase_to_dphase =
 always @ (*) begin
 	apb_state_nxt = apb_state;
 	 case (apb_state)
-		S_READY: if (ahbls_hready) apb_state_nxt = aphase_to_dphase;
-		S_WR0:                     apb_state_nxt = S_WR1;
-		S_WR1:                     apb_state_nxt = S_WR2;
-		S_WR2:   if (apbm_pready)  apb_state_nxt = apbm_pslverr ? S_ERR0 : S_READY;
-		S_RD0:                     apb_state_nxt = S_RD1;
-		S_RD1:   if (apbm_pready)  apb_state_nxt = apbm_pslverr ? S_ERR0 : S_READY;
-		S_ERR0:                    apb_state_nxt = S_ERR1;
-		S_ERR1:                    apb_state_nxt = aphase_to_dphase;
+		S_READY:  if (ahbls_hready) apb_state_nxt = aphase_to_dphase;
+		S_WR0:                      apb_state_nxt = S_WR1;
+		S_WR1:                      apb_state_nxt = S_WR2;
+		S_WR2:    if (apbm_pready)  apb_state_nxt = apbm_pslverr ? S_ERR0 : S_POSTWR;
+		S_RD0:                      apb_state_nxt = S_RD1;
+		S_RD1:    if (apbm_pready)  apb_state_nxt = apbm_pslverr ? S_ERR0 : S_POSTRD;
+		S_ERR0:                     apb_state_nxt = S_ERR1;
+		S_ERR1:                     apb_state_nxt = aphase_to_dphase;
+		// One-cycle bubble between dphase retire and S_READY: hready_resp stays
+		// asserted (so a registered-output master advances its flops) but the
+		// aphase_to_dphase decode is held off until S_READY, so we cannot
+		// re-enter S_WR0/S_RD0 on stale htrans/hwrite values. See issue #3.
+		S_POSTWR:                   apb_state_nxt = S_READY;
+		S_POSTRD:                   apb_state_nxt = S_READY;
 	endcase
 end
 
@@ -75,7 +83,9 @@ always @ (posedge clk or negedge rst_n) begin
 		apb_state <= apb_state_nxt;
 		ahbls_hready_resp <=
 			apb_state_nxt == S_READY ||
-			apb_state_nxt == S_ERR1;
+			apb_state_nxt == S_ERR1 ||
+			apb_state_nxt == S_POSTWR ||
+			apb_state_nxt == S_POSTRD;
 		ahbls_hresp <=
 			apb_state_nxt == S_ERR0 ||
 			apb_state_nxt == S_ERR1;
